@@ -14,7 +14,6 @@ MAX_TOTAL = 1 << 20
 MAX_COUNT = (1 << 32) - 1
 TRAILER = "TRAILER!!!"
 KIND_BITS = {0o100000: "file", 0o040000: "dir", 0o120000: "symlink"}
-PATH_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789._-")
 HEX = frozenset("0123456789abcdef")
 
 
@@ -64,14 +63,17 @@ def parse_magic(block, fmt):
     if not isinstance(block, dict):
         raise ValueError(ERROR)
     magic = block.get("magic")
-    if magic not in MAGICS:
+    if magic not in MAGICS or magic != FORMATS[fmt]:
         raise ValueError(ERROR)
     return magic
 
 
 def _kind(mode):
     bits = mode & 0o170000
-    return KIND_BITS.get(bits, "file")
+    kind = KIND_BITS.get(bits)
+    if kind is None:
+        raise ValueError(ERROR)
+    return kind
 
 
 def parse_fields(block):
@@ -126,25 +128,25 @@ def entry_name(block):
         return TRAILER
     kind = block.get("kind") or _kind(block["mode"])
     if kind == "dir":
-        name = name.rstrip("/")
+        if not name.endswith("/"):
+            raise ValueError(ERROR)
+        name = name[:-1]
     if name.startswith("/") or name.endswith("/") or "//" in name:
         raise ValueError(ERROR)
     for part in name.split("/"):
         if part in ("", ".", ".."):
-            raise ValueError(ERROR)
-        if any(char not in PATH_CHARS for char in part):
             raise ValueError(ERROR)
     return name
 
 
 def group_key(block):
     """Identity of one hard link group inside the archive."""
-    return (block["ino"],)
+    return (block["devmajor"], block["devminor"], block["ino"])
 
 
 def group_content(members):
     """The member whose payload defines the group content."""
-    return members[0]
+    return max(members, key=lambda item: item["mtime"])
 
 
 def _digest(text):
@@ -207,7 +209,12 @@ def run_archive(document, policy="strict"):
                 target = _text(data, 1, MAX_NAME)
                 if target.startswith("/"):
                     raise ValueError(ERROR)
-            expected = "00000000"
+                if ".." in target.split("/"):
+                    raise ValueError(ERROR)
+            if fmt == "crc":
+                expected = "%08x" % (sum(ord(char) for char in data) & 0xFFFFFFFF)
+            else:
+                expected = "00000000"
             if block["check"] != expected:
                 raise ValueError(ERROR)
     except (ValueError, TypeError, KeyError):
@@ -218,15 +225,21 @@ def run_archive(document, policy="strict"):
             if block["nlink"] > 1:
                 groups.setdefault(group_key(block), []).append(block)
         for key, members in groups.items():
-            carriers = [item for item in members if item["size"]]
-            if len(carriers) != 1:
-                raise ValueError(ERROR)
-            if carriers[0] is not group_content(members):
-                raise ValueError(ERROR)
+            for member in members:
+                if member["nlink"] != len(members):
+                    raise ValueError(ERROR)
+            content = group_content(members)
+            for member in members:
+                if member is not content and member["size"] != 0:
+                    raise ValueError(ERROR)
     except (ValueError, TypeError, KeyError):
         return _reject("hardlink", "hardlink_group", policy)
     entries = []
     try:
+        if names[-1] != TRAILER or parsed[-1]["size"] != 0:
+            raise ValueError(ERROR)
+        if TRAILER in names[:-1]:
+            raise ValueError(ERROR)
         seen = {}
         for block, name in zip(parsed, names):
             if name == TRAILER:
@@ -249,10 +262,8 @@ def run_archive(document, policy="strict"):
                     "digest": digest,
                 }
             )
-        if parsed and parsed[-1]["name"] == TRAILER and parsed[-1]["size"] != 0:
-            raise ValueError(ERROR)
         total = sum(item["size"] for item in entries)
-        if total >= MAX_TOTAL:
+        if total > MAX_TOTAL:
             raise ValueError(ERROR)
         material = "|".join("%s:%s:%s" % (item["name"], item["kind"], item["digest"]) for item in entries)
         report = hashlib.sha256(material.encode("ascii")).hexdigest()
